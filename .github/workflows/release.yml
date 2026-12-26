@@ -16,6 +16,8 @@ jobs:
         run: swift --version
       - name: Build (release)
         run: swift build -c release
+      - name: Test release binaries
+        run: .build/release/Check
       - name: Assemble .app bundle
         run: |
           APP=homelab-dashboard.app

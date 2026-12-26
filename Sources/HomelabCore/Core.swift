@@ -108,9 +108,11 @@ public struct SampleState: Equatable, Sendable {
 }
 
 public enum SampleEngineError: Error, LocalizedError {
+    case invalidResponse
     case badInteger(String)
     public var errorDescription: String? {
         switch self {
+        case .invalidResponse: return "Нет меток ответа мониторинга"
         case .badInteger(let k): return "Не удалось разобрать число для \(k)"
         }
     }
@@ -172,6 +174,7 @@ public final class SampleEngine {
     public static func apply(_ output: String, host: HostConfig, pingMs: Double?,
                              previous: SampleState?, now: Date = Date()) throws -> SampleState {
         let kv = OutputParser.keyValues(output)
+        guard let os = kv["HL_OS"], HostOS(rawValue: os) != nil else { throw SampleEngineError.invalidResponse }
         var snap = HostSnapshot(host: host)
         snap.pingMs = pingMs
         snap.status = .online

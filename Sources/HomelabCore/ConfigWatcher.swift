@@ -20,10 +20,11 @@ public final class ConfigWatcher {
     }
 
     public func start() {
-        queue.async {
+        let initial = stat()
+        queue.async { [self] in
             if self.running { return }
             self.running = true
-            self.prime()
+            (self.lastMtime, self.lastSize) = initial
             let t = DispatchSource.makeTimerSource(queue: self.queue)
             t.schedule(deadline: .now() + self.checkInterval, repeating: self.checkInterval, leeway: .milliseconds(50))
             t.setEventHandler { [weak self] in self?.check() }
@@ -38,11 +39,6 @@ public final class ConfigWatcher {
             self.timer?.cancel()
             self.timer = nil
         }
-    }
-
-    private func prime() {
-        let (m, s) = stat()
-        lastMtime = m; lastSize = s
     }
 
     private func stat() -> (Date?, Int?) {

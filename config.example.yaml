@@ -2,6 +2,7 @@ poll_interval: 5          # ОПЦИОНАЛЬНО: период обновле�
 timeout: 5
 offline_after_misses: 2
 max_concurrent: 4
+ssh_multiplexing: true   # ControlMaster, закрытие через 60 с простоя
 theme: system
 
 thresholds:

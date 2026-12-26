@@ -345,8 +345,8 @@ func testSampleEngine() throws {
     close(s2.snapshot.netDown ?? -1, 0, "net down 0 B/s (no change)")
     close(s2.snapshot.diskWrite ?? -1, 307.2, "disk write rate")
 
-    let rollPrev = try SampleEngine.apply("HL_NET_TX=100\nHL_NET_RX=100", host: h, pingMs: nil, previous: nil, now: t0)
-    let roll = try SampleEngine.apply("HL_NET_TX=50\nHL_NET_RX=300", host: h, pingMs: nil, previous: rollPrev, now: t1)
+    let rollPrev = try SampleEngine.apply("HL_OS=linux\nHL_NET_TX=100\nHL_NET_RX=100", host: h, pingMs: nil, previous: nil, now: t0)
+    let roll = try SampleEngine.apply("HL_OS=linux\nHL_NET_TX=50\nHL_NET_RX=300", host: h, pingMs: nil, previous: rollPrev, now: t1)
     ok(roll.snapshot.netUp == nil, "rolled-back tx -> no rate")
     close(roll.snapshot.netDown ?? -1, 20, "rx rate after rollback")
 
@@ -377,10 +377,12 @@ struct MockExecutor: CommandExecuting {
 
 final class MockRecordingExecutor: CommandExecuting {
     let sshResult: ExecResult
-    private(set) var calls = 0
+    private let lock = NSLock()
+    private var count = 0
+    var calls: Int { lock.withLock { count } }
     init(sshResult: ExecResult) { self.sshResult = sshResult }
     func run(_ argv: [String]) -> ExecResult {
-        calls += 1
+        lock.withLock { count += 1 }
         if argv.first?.contains("ping") == true {
             return ExecResult(exitCode: 0, stdout: "round-trip min/avg/max = 1.000/2.500/4.000 ms")
         }
@@ -391,6 +393,7 @@ final class MockRecordingExecutor: CommandExecuting {
 func testPoller() {
     print("-- Poller --")
     let okOut = """
+    HL_OS=linux
     HL_CORES=12
     HL_UPTIME=3600
     HL_MEM_TOTAL=17179869184
@@ -483,12 +486,11 @@ func testWatcher() {
     try? "a: 1\n".write(to: file, atomically: true, encoding: .utf8)
 
     let watcher = ConfigWatcher(path: file.path, checkInterval: 0.05)
-    var fired = false
-    watcher.onChange = { fired = true }
+    let fired = DispatchSemaphore(value: 0)
+    watcher.onChange = { fired.signal() }
     watcher.start()
-    try? "a: 2\n".write(to: file, atomically: true, encoding: .utf8)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-    ok(fired, "watcher fires onChange on file edit")
+    try? "a: 22\n".write(to: file, atomically: true, encoding: .utf8)
+    ok(fired.wait(timeout: .now() + 2) == .success, "watcher fires onChange on file edit")
     watcher.stop()
     try? FileManager.default.removeItem(at: dir)
 }
@@ -723,19 +725,23 @@ func testGpu() throws {
     // executor отличает GPU-пробу от основного батча по маркерам, которых нет
     // в основном батче (query-gpu / PerformanceStatistics)
     final class GpuAwareExecutor: CommandExecuting {
-        let rec = CallRecorder()
+        private let lock = NSLock()
         let mainOut = "HL_OS=linux\nHL_CORES=8\nHL_GPU=1\n"
-        var probes = 0
+        private var count = 0
+        var probes: Int { lock.withLock { count } }
         /// true — зонд отвечает успешно, но без GPU-строк (транзиентный сбой nvidia-smi)
-        var emptyProbes = false
+        private var empty = false
+        var emptyProbes: Bool {
+            get { lock.withLock { empty } }
+            set { lock.withLock { empty = newValue } }
+        }
         func run(_ argv: [String]) -> ExecResult {
-            rec.calls.append(argv.joined(separator: " "))
             if argv.first?.contains("ping") == true {
                 return ExecResult(exitCode: 0, stdout: "round-trip min/avg/max = 1.000/2.500/4.000 ms")
             }
             let joined = argv.joined(separator: " ")
             if joined.contains("query-gpu") || joined.contains("PerformanceStatistics") {
-                probes += 1
+                lock.withLock { count += 1 }
                 if emptyProbes { return ExecResult(exitCode: 0, stdout: "__HOMELAB_START__\n") }
                 return ExecResult(exitCode: 0, stdout: "__HOMELAB_START__\nHL_GPU=NVIDIA RTX 4090|25757220864|6514802688|42\n")
             }
@@ -782,10 +788,132 @@ func testGpu() throws {
     // GPU-проба не влияет на статус: хост остаётся online даже при пустом выводе
 }
 
+func testSafety() throws {
+    print("-- Config and SSH safety --")
+    let h = HostConfig(name: "server #1", ssh: "u:alias@h:2222", group: "a: b", tags: ["a,b", "true", "001", "x]"])
+    var cfg = Config()
+    cfg.hosts = [h]
+    cfg.groups = [GroupDef(name: "a: b")]
+    cfg.tags = [TagDef(name: "x, \"a\" #1 } O'Brien", color: "blue")]
+    cfg.sshMultiplexing = false
+    eq(try Config.parse(cfg.yaml), cfg, "quoted strings and multiplexing round trip")
+    for invalid in ["hosts: invalid", "hosts: [", "hosts: []\nhosts: []", "hosts: []\nbroken",
+                    "hosts:\n- name: a\n  ssh: h\n- name: a\n  ssh: h2",
+                    "hosts:\n- name: a\n  ssh: h\n- name: b\n  ssh: h",
+                    "hosts:\n- name: a\n  ssh: -x", "hosts: []\nmax_concurrent: 0"] {
+        ok((try? Config.parse(invalid)) == nil, "invalid config rejected")
+    }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("config.yaml")
+    var file = ConfigFile(path: url.path)
+    eq(try file.load(), Config(), "missing file permits first save")
+    try file.save(cfg)
+    eq(try file.load(), cfg, "read saved config")
+    try file.save(Config())
+    eq(try Data(contentsOf: url.appendingPathExtension("bak")), Data(cfg.yaml.utf8), "backup contains original bytes")
+    for target in [url, url.appendingPathExtension("bak")] {
+        let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
+        eq(attributes[.posixPermissions] as? Int, 0o600, "config and backup private")
+    }
+    let broken = Data("hosts: invalid".utf8)
+    try broken.write(to: url)
+    ok((try? file.save(cfg)) == nil, "external edits block stale writes")
+    var fresh = ConfigFile(path: url.path)
+    ok((try? fresh.load()) == nil && (try? fresh.save(cfg)) == nil, "broken startup file protected")
+    eq(try Data(contentsOf: url), broken, "original file preserved")
+
+    let recorder = RecordingExecutor(result: ExecResult(exitCode: 0, stdout: ""))
+    let runner = SshRunner(executor: recorder)
+    for bad in ["-x", "u@-x", "u@host;test", "a b", "u@h:0", "h:65536", "u@h\nx", "h'","a@b@c"] {
+        ok(SshRunner.shellCommand(bad) == nil && QuickAdd.parse(bad, currentUser: "me") == nil, "invalid target rejected")
+        runner.run(HostConfig(name: "bad", ssh: bad), timeout: 1, batch: "test")
+    }
+    ok(recorder.rec.calls.isEmpty, "invalid target never executed")
+    eq(SshRunner.shellCommand(h.ssh), "/usr/bin/ssh -o ServerAliveInterval=30 '-p' '2222' 'u:alias@h'", "quoted terminal command")
+    eq(SshRunner.tail(for: "u@[2001:db8::1]:2222"), ["-p", "2222", "u@2001:db8::1"], "IPv6 port")
+    eq(SshRunner.split("2001:db8::1").1, nil, "bare IPv6 has no port")
+    runner.run(h, timeout: 1, batch: "main")
+    runner.run(h, timeout: 1, batch: "gpu")
+    let calls = recorder.rec.calls
+    ok(calls[0].contains("ControlMaster=auto") && calls[0].contains("ControlPersist=60s"), "multiplexing enabled")
+    eq(calls[0].dropLast(4), calls[1].dropLast(3), "same socket for GPU and main")
+    SshRunner(executor: recorder, reuse: false).run(h, timeout: 1, batch: "main")
+    ok(recorder.rec.calls.last?.contains("ControlMaster=no -S none") == true, "multiplexing disabled")
+}
+
+func testPollingFailures() {
+    final class SequenceExecutor: CommandExecuting {
+        var results = [ExecResult(exitCode: 0, stdout: "HL_OS=linux\nHL_CORES=4"),
+                       ExecResult(exitCode: 0, stdout: ""),
+                       ExecResult(exitCode: 0, stdout: "banner"),
+                       ExecResult(exitCode: 0, stdout: "HL_OS=linux"),
+                       ExecResult(exitCode: 255, stdout: ""),
+                       ExecResult(exitCode: 255, stdout: "")]
+        func run(_ argv: [String]) -> ExecResult { results.removeFirst() }
+    }
+    let ping = PingRunner(executor: MockExecutor(sshResult: ExecResult(exitCode: 1, stdout: "")))
+    let h = HostConfig(name: "a", ssh: "a")
+    var c = Config()
+    c.maxConcurrent = 1
+    let p = Poller(config: c, ssh: SshRunner(executor: SequenceExecutor()), pinger: ping)
+    for status in [HostStatus.online, .pending, .offline, .online, .pending, .offline] {
+        let snap = p.collectOnce(h)
+        eq(snap.status, status, "invalid output and SSH failures count toward offline")
+        eq(p.snapshot(for: h.name), snap, "cache and published status agree")
+        if status == .offline && snap.cores != nil { eq(snap.cores, 4, "last good metrics retained") }
+    }
+
+    final class BlockingExecutor: CommandExecuting {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        var calls = 0
+        func run(_ argv: [String]) -> ExecResult {
+            lock.lock()
+            calls += 1
+            let first = calls == 1
+            lock.unlock()
+            if first {
+                started.signal()
+                _ = release.wait(timeout: .now() + 3)
+            }
+            return ExecResult(exitCode: 0, stdout: "HL_OS=linux")
+        }
+    }
+    let ex = BlockingExecutor()
+    let slots = Poller.Slots()
+    let busy = Poller(config: c, ssh: SshRunner(executor: ex), pinger: ping, slots: slots, slotTimeout: 0.01)
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async { busy.collectOnce(h); done.signal() }
+    ok(ex.started.wait(timeout: .now() + 2) == .success, "slot occupied")
+    let other = HostConfig(name: "b", ssh: "b")
+    busy.collectOnce(other)
+    busy.collectGpuOnce(other)
+    eq(ex.calls, 1, "busy slot blocks both probes")
+    ok(busy.snapshot(for: other.name) == nil, "skips do not count as misses")
+    busy.stop()
+    let replacement = Poller(config: c, ssh: SshRunner(executor: ex), pinger: ping, slots: slots, slotTimeout: 0.01)
+    replacement.collectOnce(other)
+    eq(ex.calls, 1, "reload shares limit with prior in-flight requests")
+    ex.release.signal()
+    ok(done.wait(timeout: .now() + 2) == .success, "slot released")
+    busy.collectOnce(other)
+    eq(ex.calls, 1, "stopped poller cannot start new requests")
+    replacement.collectOnce(other)
+    eq(ex.calls, 2, "polling resumes")
+}
+
 // MARK: - main
 
 
 do {
+    if CommandLine.arguments.dropFirst().first == "--loopback-probe" {
+        exit(runLoopbackProbe())
+    }
+    try testReliability()
+    try testSafety()
+    testPollingFailures()
     try testYaml()
     testQuickAdd()
     try testYamlRoundTrip()

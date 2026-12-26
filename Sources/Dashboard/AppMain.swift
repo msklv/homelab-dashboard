@@ -16,14 +16,22 @@ final class DashboardStore: ObservableObject {
 
     public let log: LogStore
 
+    private let slots = Poller.Slots()
     private var poller: Poller?
     private var watcher: ConfigWatcher?
+    private var file: ConfigFile
     private(set) var path: String
 
     init(path: String, log: LogStore) {
         self.path = path
         self.log = log
-        self.config = (try? Config.load(from: path)) ?? Config()
+        var file = ConfigFile(path: path)
+        do { self.config = try file.load() }
+        catch {
+            self.config = Config()
+            self.errorMessage = error.localizedDescription
+        }
+        self.file = file
         let saved = UserDefaults.standard.string(forKey: "themeOverride")
         self.themeOverride = saved.flatMap(ThemeMode.init(rawValue:))
         self.collapsedGroups = config.collapsedGroupNames
@@ -36,13 +44,15 @@ final class DashboardStore: ObservableObject {
 
         let watcher = ConfigWatcher(path: path)
         watcher.onChange = { [weak self] in
-            guard let self else { return }
-            if let c = try? Config.load(from: self.path) {
-                DispatchQueue.main.async { self.reload(c) }
-            } else {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Конфиг некорректен — оставлен прежний"
-                    self.log.log(.error, "config", "Ошибка чтения конфига — оставлен прежний")
+            DispatchQueue.main.async {
+                guard let self else { return }
+                do {
+                    let updated = try self.file.load()
+                    self.errorMessage = nil
+                    if updated != self.config { self.reload(updated) }
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                    self.log.log(.error, "config", error.localizedDescription)
                 }
             }
         }
@@ -53,9 +63,12 @@ final class DashboardStore: ObservableObject {
     private func startPoller(with c: Config) {
         poller?.stop()
         poller = nil
-        let p = Poller(config: c, log: log, collapsedGroups: collapsedGroups, gpuPanels: gpuOpen)
-        p.onUpdate = { [weak self] _, snap in
-            DispatchQueue.main.async { self?.snapshots[snap.host.name] = snap }
+        let p = Poller(config: c, log: log, collapsedGroups: collapsedGroups, gpuPanels: gpuOpen, slots: slots)
+        p.onUpdate = { [weak self, weak p] _, snap in
+            DispatchQueue.main.async {
+                guard let self, let p, self.poller === p else { return }
+                self.snapshots[snap.host.name] = snap
+            }
         }
         poller = p
         p.start()
@@ -66,8 +79,7 @@ final class DashboardStore: ObservableObject {
         config = c
         errorMessage = nil
         log.log(.info, "config", "Конфиг перечитан: хостов \(added.count)")
-        let names = Set(added)
-        snapshots = snapshots.filter { names.contains($0.key) }
+        snapshots = snapshots.filter { c.hosts.contains($0.value.host) }
         pausedHosts = [] // сброс пауз при перечитывании конфига
         // Свёрнутость: реальные группы — из конфига; runtime-только (напр. «Прочее»,
         // которого нет в YAML) сохраняются через перезагрузку.
@@ -86,11 +98,10 @@ final class DashboardStore: ObservableObject {
         var c = config
         guard mutate(&c) else { return false }
         do {
-            let dir = (path as NSString).deletingLastPathComponent
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try c.yaml.write(toFile: path, atomically: true, encoding: .utf8)
+            try file.save(c)
         } catch {
-            reload(c) // fallback: только в память
+            errorMessage = "Не удалось сохранить конфиг. " + error.localizedDescription
+            log.log(.error, "config", error.localizedDescription)
             return false
         }
         reload(c)
@@ -114,11 +125,11 @@ final class DashboardStore: ObservableObject {
             return true
         }
         if ok {
-            log.log(.info, "action", "Добавлен хост: \(raw.trimmingCharacters(in: .whitespacesAndNewlines))")
+            log.log(.info, "action", "Хост добавлен")
         } else {
             log.log(message == nil ? .error : .warn, "action", message ?? "Не удалось сохранить конфиг")
         }
-        return ok ? nil : message
+        return ok ? nil : (message ?? errorMessage ?? "Не удалось сохранить конфиг")
     }
 
     // MARK: - Drag&drop (группа) и удаление
@@ -373,8 +384,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum TerminalOpener {
     static func open(_ destination: String, log: LogStore? = nil) {
         // Та же строка подключения, что и у опроса: ssh: из конфига + -p, без ProxyJump.
-        let tail = SshRunner.tail(for: destination).joined(separator: " ")
-        let raw = "ssh -o ServerAliveInterval=30 \(tail)"
+        guard let raw = SshRunner.shellCommand(destination) else {
+            log?.log(.error, "terminal", "Недопустимый SSH-адрес")
+            return
+        }
         let escaped = raw.replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "Terminal"
@@ -392,10 +405,10 @@ enum TerminalOpener {
             let hint = code == -1743
                 ? " — разрешите «Конфиденциальность и безопасность → Автоматизация → Terminal» для homelab-dashboard"
                 : ""
-            log?.log(.error, "terminal", "Не удалось открыть терминал (\(destination)): \(msg)\(hint)")
+            log?.log(.error, "terminal", "Не удалось открыть терминал: \(msg)\(hint)")
             NSLog("HLD: не удалось открыть терминал: %@ (%d)", msg, code)
         } else {
-            log?.log(.info, "terminal", "Открыт терминал: ssh \(destination)")
+            log?.log(.info, "terminal", "Открыт SSH-терминал")
         }
     }
 }

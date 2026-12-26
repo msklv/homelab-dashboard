@@ -33,7 +33,7 @@ public enum YamlMini {
 
     private static func lines(of text: String) -> [Line] {
         var out: [Line] = []
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for raw in text.split(whereSeparator: { $0.isNewline }) {
             var s = raw[...]
             let ns = s.count - s.drop { $0 == " " }.count
             while let first = s.first, first == " " { s = s.dropFirst() }
@@ -47,8 +47,10 @@ public enum YamlMini {
 
     /// Убирает `#`-комментарий вне кавычек. Кавычки не разбираются глубоко — достаточно не трогать '#' в простых строках.
     private static func stripComment(_ s: String) -> String {
-        var inS = false, inD = false
+        var inS = false, inD = false, escaped = false
         for (i, ch) in s.enumerated() {
+            if escaped { escaped = false; continue }
+            if inD && ch == "\\" { escaped = true; continue }
             if ch == "'" && !inD { inS.toggle() }
             else if ch == "\"" && !inS { inD.toggle() }
             else if ch == "#" && !inS && !inD {
@@ -64,7 +66,8 @@ public enum YamlMini {
         guard let first = ls.first else { return .map([:]) }
         let base = first.indent
         var p = Parser(ls: ls)
-        let val = p.parseMapping(keyIndent: base)
+        let val = try p.parseMapping(keyIndent: base)
+        guard p.cur() == nil else { throw YamlMiniError.unexpected("неверный отступ или ключ, запись \(p.idx + 1)") }
         return .map(val)
     }
 
@@ -77,33 +80,34 @@ public enum YamlMini {
         func cur() -> Line? { idx < ls.count ? ls[idx] : nil }
         func peekNonBlank() -> Line? { idx < ls.count ? ls[idx] : nil }
 
-        mutating func parseMapping(keyIndent: Int) -> [String: YVal] {
+        mutating func parseMapping(keyIndent: Int) throws -> [String: YVal] {
             var map: [String: YVal] = [:]
             while let ln = cur(), ln.indent == keyIndent, !ln.isSeq {
                 guard let kv = splitKV(ln.text) else { break }
                 idx += 1
-                map[kv.key] = value(for: kv.val, parentIndent: keyIndent)
+                guard !kv.key.isEmpty, map[kv.key] == nil else { throw YamlMiniError.unexpected("повтор или пропуск ключа") }
+                map[kv.key] = try value(for: kv.val, parentIndent: keyIndent)
             }
             return map
         }
 
         /// Значение для `key: val`, где k может быть пустым (блок на след. строке).
-        private mutating func value(for raw: String, parentIndent: Int) -> YVal {
+        private mutating func value(for raw: String, parentIndent: Int) throws -> YVal {
             if raw.isEmpty {
                 if let nx = peekNonBlank() {
                     if nx.isSeq && nx.indent >= parentIndent {
                         // zero-indent блок-последовательность (`key:\n- a`): отступ элементов
                         // РАВЕН отступу ключа — валидный YAML, раньше падал в .null
-                        return .arr(parseSequence(at: nx.indent))
+                        return .arr(try parseSequence(at: nx.indent))
                     }
-                    if nx.indent > parentIndent { return .map(parseMapping(keyIndent: nx.indent)) }
+                    if nx.indent > parentIndent { return .map(try parseMapping(keyIndent: nx.indent)) }
                 }
                 return .null
             }
-            return parseInline(raw)
+            return try parseInline(raw)
         }
 
-        mutating func parseSequence(at itemIndent: Int) -> [YVal] {
+        mutating func parseSequence(at itemIndent: Int) throws -> [YVal] {
             var items: [YVal] = []
             while let ln = cur(), ln.indent == itemIndent, ln.isSeq {
                 let rest = String(ln.text.dropFirst(1)).trimmingCharacters(in: .whitespaces)
@@ -113,51 +117,76 @@ public enum YamlMini {
                 var item: YVal
                 if rest.isEmpty {
                     if let nx = peekNonBlank(), nx.indent > itemIndent {
-                        item = nx.isSeq ? .arr(parseSequence(at: nx.indent)) : .map(parseMapping(keyIndent: nx.indent))
+                        item = nx.isSeq ? .arr(try parseSequence(at: nx.indent)) : .map(try parseMapping(keyIndent: nx.indent))
                     } else { item = .null }
                 } else if rest.hasPrefix("{") || rest.hasPrefix("[") {
-                    item = parseFlow(rest)
+                    item = try parseFlow(rest)
                 } else if let kv = splitKV(rest) {
-                    var m: [String: YVal] = [kv.key: value(for: kv.val, parentIndent: itemIndent)]
+                    var m: [String: YVal] = [kv.key: try value(for: kv.val, parentIndent: itemIndent)]
                     while let nx = cur(), nx.indent == keyIndent, !nx.isSeq,
                           let k2 = splitKV(nx.text) {
                         idx += 1
-                        m[k2.key] = value(for: k2.val, parentIndent: keyIndent)
+                        guard m[k2.key] == nil else { throw YamlMiniError.unexpected("повтор ключа") }
+                        m[k2.key] = try value(for: k2.val, parentIndent: keyIndent)
                     }
                     item = .map(m)
                 } else {
-                    item = parseScalar(rest)
+                    item = try scalar(rest)
                 }
                 items.append(item)
             }
             return items
         }
 
-        private func parseInline(_ s: String) -> YVal {
-            let t = s.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("{") || t.hasPrefix("[") { return parseFlow(t) }
-            return parseScalar(t)
+        private func scalar(_ s: String) throws -> YVal {
+            if s.hasPrefix("\"") {
+                guard let value = try? JSONDecoder().decode(String.self, from: Data(s.utf8)) else {
+                    throw YamlMiniError.unexpected("некорректная строка в кавычках")
+                }
+                return .str(value)
+            }
+            if s.hasPrefix("'") {
+                guard s.count >= 2, s.hasSuffix("'") else { throw YamlMiniError.unexpected("незакрытая строка") }
+                return .str(String(s.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'"))
+            }
+            return parseScalar(s)
         }
 
-        private func parseFlow(_ t: String) -> YVal {
-            if t.hasPrefix("[") {
-                guard let close = t.firstIndex(of: "]") else { return parseScalar(t) }
-                let inner = t[t.index(after: t.startIndex)..<close]
-                let items = inner.split(separator: ",").map { parseScalar(String($0).trimmingCharacters(in: .whitespaces)) }
-                return .arr(items)
+        private func parseInline(_ s: String) throws -> YVal {
+            if s.hasPrefix("{") || s.hasPrefix("[") { return try parseFlow(s) }
+            return try scalar(s)
+        }
+
+        private func parseFlow(_ t: String) throws -> YVal {
+            let list = t.hasPrefix("[")
+            guard t.last == (list ? "]" : "}") else { throw YamlMiniError.unexpected("незакрытый список или объект") }
+            var quote: Character?
+            var escaped = false
+            var parts: [String] = []
+            var part = ""
+            for ch in t.dropFirst().dropLast() {
+                if escaped { escaped = false }
+                else if quote == "\"" && ch == "\\" { escaped = true }
+                else if ch == quote { quote = nil }
+                else if quote == nil && (ch == "\"" || ch == "'") { quote = ch }
+                else if ch == "," && quote == nil {
+                    parts.append(part.trimmingCharacters(in: .whitespaces))
+                    part = ""
+                    continue
+                }
+                part.append(ch)
             }
-            guard let close = t.firstIndex(of: "}") else { return parseScalar(t) }
-            let inner = t[t.index(after: t.startIndex)..<close]
+            guard quote == nil else { throw YamlMiniError.unexpected("незакрытая строка") }
+            let last = part.trimmingCharacters(in: .whitespaces)
+            if !last.isEmpty { parts.append(last) }
+            if list { return .arr(try parts.map(scalar)) }
             var map: [String: YVal] = [:]
-            for part in inner.split(separator: ",") {
-                let s = part.trimmingCharacters(in: .whitespaces)
-                guard let kv = splitKV(s) else { map[kvFallback(s)] = .null; continue }
-                map[kv.key] = parseScalar(kv.val)
+            for entry in parts {
+                guard let kv = splitKV(entry), map[kv.key] == nil else { throw YamlMiniError.unexpected("неверный ключ") }
+                map[kv.key] = try scalar(kv.val)
             }
             return .map(map)
         }
-
-        private func kvFallback(_ s: String) -> String { s }
     }
 
     /// Разделяет `key: value` по первому ':'.

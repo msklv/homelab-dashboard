@@ -1034,7 +1034,7 @@ private enum HostCardMarkdown {
         var lines: [String] = []
             lines.append("### \(title)  ·  \(status)  ·  ping \(ping)")
             lines.append("")
-            let sshCmd = "ssh " + SshRunner.tail(for: s.host.ssh).joined(separator: " ")
+            let sshCmd = SshRunner.shellCommand(s.host.ssh) ?? "—"
             lines.append("- **Подключение:** `\(sshCmd)`")
         lines.append("- **Хост:** \(osName) · \(cores) Cores · RAM \(ramUsed)/\(ramTotal) (\(ramPct)) · Диск \(kind) \(disk)")
         lines.append("- **Нагрузка:** CPU **\(cpu)** · RAM **\(ramPct)**")

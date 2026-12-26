@@ -76,7 +76,8 @@
 poll_interval: 5          # ОПЦИОНАЛЬНО, сек (по умолчанию 5)
 timeout: 5                # сек, таймаут ssh-сессии
 offline_after_misses: 2   # N неудачных опросов подряд → offline
-max_concurrent: 4         # параллельных ssh
+max_concurrent: 4         # общий лимит для основных и GPU-запросов
+ssh_multiplexing: true    # ControlMaster=auto, ControlPersist=60s
 theme: system             # system | light | dark
 
 thresholds:               # пороги окраски колец CPU/RAM (в %)
@@ -138,8 +139,8 @@ hosts:
 | Наличие GPU (флаг) | `nvidia-smi` в PATH ИЛИ amdgpu sysfs `mem_info_vram_total` | AGX-акселератор в `ioreg` (или PCI-класс 0300) | `HL_GPU=0/1`, включает кнопку GPU |
 | GPU: имя, VRAM занято/всего, утил % | `nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits` (MiB→байты); fallback — amdgpu sysfs (`mem_info_vram_used/total`, `gpu_busy_percent`), имя карты — `lspci -mm` (поле 6), иначе `pci.ids` по `PCI_ID` из `uevent`, иначе `AMD GPU <id>` | `AGXAccelerator/PerformanceStatistics`: «Device Utilization %» + «In use system memory»; всего = лимит `iogpu.wired_limit_mb` (0/нет → ¾ RAM) | **ленивый отдельный зонд**, только при раскрытой GPU-панели карточки; по строке `HL_GPU=name|totalB|usedB|pct` на GPU |
 
-Ненулевой код выхода/таймаут ssh = неуспешный опрос; хост считает промахи → offline.
-GPU-зонд — вторая ssh-сессия; его сбой НЕ влияет на статус хоста (метрики просто не обновляются).
+Ненулевой код выхода, таймаут SSH или отсутствие распознанного HL_OS считаются пропуском. После offline_after_misses пропусков подряд статус меняется на offline. При таймауте ожидания слота (30 с) запрос пропускается без изменения статуса и счётчика.
+GPU-зонд запускает отдельную команду через общее SSH-соединение при включённом ControlMaster, его сбой НЕ влияет на статус хоста (метрики просто не обновляются).
 
 ---
 

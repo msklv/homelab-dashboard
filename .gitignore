@@ -5,6 +5,8 @@
 
 # приватный конфиг с реальными хостами — НЕ публикуем
 config.yaml
+*.yaml.bak
+*.yml.bak
 
 # Xcode
 *.xcodeproj/xcuserdata/

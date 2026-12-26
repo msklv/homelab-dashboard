@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Network
 
 public struct ExecResult: Equatable, Sendable {
     public let exitCode: Int32
@@ -15,12 +17,14 @@ public protocol CommandExecuting {
 
 /// Исполнитель системных команд через Process (ssh, ping и т.п.).
 public struct SystemCommandExecutor: CommandExecuting {
-    public init() {}
+    public init(maxExecSeconds: TimeInterval = 25) {
+        self.maxExecSeconds = maxExecSeconds
+    }
 
     /// Потолочный лимит на выполнение любой remote-команды. ConnectTimeout режет только
     /// TCP-фазу; без этого лимита зависшая команда блокировала бы очередь хоста и слот
     /// семафора навсегда.
-    private let maxExecSeconds: TimeInterval = 25
+    private let maxExecSeconds: TimeInterval
 
     public func run(_ argv: [String]) -> ExecResult {
         guard argv.count >= 1 else { return ExecResult(exitCode: -1, stdout: "") }
@@ -38,32 +42,47 @@ public struct SystemCommandExecutor: CommandExecuting {
             return ExecResult(exitCode: -1, stdout: "exec error: \(error)")
         }
 
-        // Читаем stdout в фоне (readToEnd блокирует), пока отслеживаем потолочный таймаут.
-        let handle = pipe.fileHandleForReading
-        let q = DispatchQueue(label: "homelab.exec.read")
-        let done = DispatchSemaphore(value: 0)
-        var data = Data()
-        q.async {
-            data = (try? handle.readToEnd()) ?? Data()
-            done.signal()
-        }
-
-        let deadline = Date().addingTimeInterval(maxExecSeconds)
-        while done.wait(timeout: .now()) == .timedOut {
-            if Date() >= deadline {
-                p.terminate()
-                usleep(50_000)
-                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        // Оба канала нужно читать до выхода процесса. EOF одного из них
+        // не означает, что процесс завершился. Потомок может удерживать pipe.
+        let handles = [pipe.fileHandleForReading, epipe.fileHandleForReading]
+        defer { for handle in handles { try? handle.close() } }
+        var descriptors = handles.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var buffers = [Data(), Data()]
+        var chunk = [UInt8](repeating: 0, count: 32_768)
+        let deadline = DispatchTime.now() + maxExecSeconds
+        var timedOut = false
+        while true {
+            if DispatchTime.now() >= deadline {
+                timedOut = true
+                if p.isRunning {
+                    p.terminate()
+                    usleep(50_000)
+                    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                }
                 break
             }
-            usleep(10_000)
+            let running = p.isRunning
+            let ready = poll(&descriptors, 2, running ? 20 : 0)
+            if ready < 0 && errno == EINTR { continue }
+            if ready <= 0 {
+                if !running { break }
+                continue
+            }
+            for i in descriptors.indices where descriptors[i].revents != 0 {
+                let count = read(descriptors[i].fd, &chunk, chunk.count)
+                if count > 0 {
+                    buffers[i].append(contentsOf: chunk.prefix(count))
+                } else if count == 0 || errno != EINTR {
+                    descriptors[i].fd = -1
+                }
+            }
+            if descriptors.allSatisfy({ $0.fd == -1 }) && !p.isRunning { break }
         }
         p.waitUntilExit()
-        var out = String(data: data, encoding: .utf8) ?? ""
-        // Для диагностики: при ненулевом exit-коде подмешиваем stderr в вывод.
-        let edata = try? epipe.fileHandleForReading.readToEnd()
-        if p.terminationStatus != 0, let edata, let es = String(data: edata, encoding: .utf8), !es.isEmpty {
-            out += "\n[stderr]\n" + es
+        var out = String(decoding: buffers[0], as: UTF8.self)
+        if timedOut { return ExecResult(exitCode: 124, stdout: out + "\n[stderr]\ntimeout") }
+        if p.terminationStatus != 0 && !buffers[1].isEmpty {
+            out += "\n[stderr]\n" + String(decoding: buffers[1], as: UTF8.self)
         }
         return ExecResult(exitCode: p.terminationStatus, stdout: out)
     }
@@ -72,45 +91,76 @@ public struct SystemCommandExecutor: CommandExecuting {
 /// Обёртка ssh: запускает batch на хосте одной сессией, с таймаутом.
 public struct SshRunner {
     public let executor: CommandExecuting
-    public init(executor: CommandExecuting = SystemCommandExecutor()) { self.executor = executor }
+    private let reuse: Bool
 
-    /// Выполнить batch на сервере.
-    public func run(_ host: HostConfig, timeout: Int, batch: String) -> ExecResult {
-            var argv = [
-                "/usr/bin/ssh",
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=\(max(1, timeout))",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "LogLevel=ERROR",
-            ]
-            argv += SshRunner.tail(for: host.ssh)   // [-p port] + destination из ssh:
-            argv += [batch]
-            return executor.run(argv)
-        }
-
-        /// Строит «хвост» команды ssh прямо из строки подключения из конфига
-        /// (`ssh:` — это готовая цель, храним и подключаемся по ней как есть).
-        /// `user@host[:port]` → `["-p", port, user@host]`; порт из хвоста выносится
-        /// в `-p`. Двоеточие в user-части (`login:token@host`) — это часть имени
-        /// пользователя, НЕ маркер ProxyJump: передаём destination как есть.
-        public static func tail(for destination: String) -> [String] {
-            let (target, port) = SshRunner.split(destination)
-            var out: [String] = []
-            if let port { out += ["-p", "\(port)"] }
-            out += [target]
-            return out
-        }
-
-        /// Разбирает ssh-адрес на (target, port?). Синтаксис `user@host[:port]`.
-        /// Порт — только если после последнего `:` чистые цифры (не ломать [IPv6]).
-        public static func split(_ ssh: String) -> (String, Int?) {
-            guard let c = ssh.lastIndex(of: ":") else { return (ssh, nil) }
-            let tail = ssh[ssh.index(after: c)...]
-            guard !tail.isEmpty, tail.allSatisfy({ $0.isNumber }) else { return (ssh, nil) }
-            guard let p = Int(tail), p > 0, p <= 65535 else { return (ssh, nil) }
-            return (String(ssh[..<c]), p)
-        }
+    public init(executor: CommandExecuting = SystemCommandExecutor(), reuse: Bool = true) {
+        self.executor = executor
+        self.reuse = reuse
     }
+
+    // %C различает конечные адреса, дополнительный хеш разделяет SSH-алиасы.
+    // Путь короткий из-за ограничения длины Unix-сокета в macOS.
+    private static func socketPath(_ destination: String) -> String? {
+        let dir = "/private/tmp/hld-\(geteuid())"
+        guard mkdir(dir, 0o700) == 0 || errno == EEXIST else { return nil }
+        var info = stat()
+        guard lstat(dir, &info) == 0, info.st_uid == geteuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700 else { return nil }
+        let id = SHA256.hash(data: Data(destination.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
+        return "\(dir)/\(id)-%C"
+    }
+
+    @discardableResult
+    public func run(_ host: HostConfig, timeout: Int, batch: String) -> ExecResult {
+        guard Self.isValidTarget(host.ssh) else { return ExecResult(exitCode: -1, stdout: "Invalid SSH destination") }
+        var argv = ["/usr/bin/ssh", "-n", "-T", "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=\(max(1, timeout))",
+                    "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR"]
+        if reuse, let path = Self.socketPath(host.ssh) {
+            argv += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60s", "-S", path,
+                     "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"]
+        } else {
+            argv += ["-o", "ControlMaster=no", "-S", "none"]
+        }
+        return executor.run(argv + Self.tail(for: host.ssh) + [batch])
+    }
+
+    public static func isValidTarget(_ destination: String) -> Bool {
+        let target = split(destination).0
+        let parts = target.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count <= 2, let host = parts.last, !host.isEmpty, !host.hasPrefix("-") else { return false }
+        func allowed(_ s: Substring, extra: String) -> Bool {
+            !s.isEmpty && !s.hasPrefix("-") && s.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || extra.contains($0))
+            }
+        }
+        if parts.count == 2 && !allowed(parts[0], extra: "._-:+") { return false }
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            return allowed(host.dropFirst().dropLast(), extra: ":.") && IPv6Address(String(host.dropFirst().dropLast())) != nil
+        }
+        return host.contains(":") ? allowed(host, extra: ":.") && IPv6Address(String(host)) != nil : allowed(host, extra: "._-")
+    }
+
+    public static func tail(for destination: String) -> [String] {
+        guard isValidTarget(destination) else { return [] }
+        let (target, port) = split(destination)
+        return (port.map { ["-p", String($0)] } ?? []) + [target.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "")]
+    }
+
+    public static func shellCommand(_ destination: String) -> String? {
+        let args = tail(for: destination)
+        guard !args.isEmpty else { return nil }
+        return "/usr/bin/ssh -o ServerAliveInterval=30 " + args.map { "'\($0)'" }.joined(separator: " ")
+    }
+
+    public static func split(_ ssh: String) -> (String, Int?) {
+        let host = ssh.split(separator: "@", omittingEmptySubsequences: false).last ?? ""
+        guard let c = host.lastIndex(of: ":"), host[..<c].hasSuffix("]") || !host[..<c].contains(":") else { return (ssh, nil) }
+        let tail = host[host.index(after: c)...]
+        guard tail.allSatisfy({ $0.isASCII && $0.isNumber }), let p = Int(tail), (1...65535).contains(p) else { return (ssh, nil) }
+        return (String(ssh[..<c]), p)
+    }
+}
 
 /// Задержка до хоста через системный ping.
 public struct PingRunner {

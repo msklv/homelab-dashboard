@@ -40,6 +40,7 @@ public enum QuickAdd {
             guard let n = normalizeSshCli(s) else { return nil }
             s = n
         }
+        if s.hasPrefix("@") { s = currentUser + s }
         var name: String
         var ssh: String
         if let at = s.firstIndex(of: "@") {
@@ -51,7 +52,7 @@ public enum QuickAdd {
             ssh = currentUser + "@" + s
         }
         if let f = forcedName { name = f }
-        guard !name.isEmpty else { return nil }
+        guard !name.isEmpty, SshRunner.isValidTarget(ssh) else { return nil }
         return Dest(name: name, ssh: ssh)
     }
 
@@ -77,8 +78,7 @@ public enum QuickAdd {
             addr = String(rest[..<flag.lowerBound]).trimmingCharacters(in: .whitespaces)
             tail = String(rest[flag.lowerBound...])
         } else if rest.hasSuffix(" -p") || rest.hasSuffix(" -P") {
-            addr = String(rest.dropLast(3)).trimmingCharacters(in: .whitespaces)
-            tail = ""
+            return nil
         } else if head == "ssh" {
             addr = rest
             tail = ""
@@ -91,10 +91,10 @@ public enum QuickAdd {
         var port: Int?
         let t = tail.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("-p") || t.hasPrefix("-P") {
-            let digits = t.dropFirst(2).trimmingCharacters(in: .whitespaces).prefix(while: { $0.isNumber })
-            guard !digits.isEmpty, let p = Int(digits), (1...65535).contains(p) else { return nil }
+            let digits = t.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            guard digits.allSatisfy({ $0.isNumber }), let p = Int(digits), (1...65535).contains(p) else { return nil }
             port = p
-        }
+        } else if !t.isEmpty { return nil }
 
         // добавляем :port к host-части (после "@"), если inline-порта ещё нет
         var out = addr
@@ -105,7 +105,8 @@ public enum QuickAdd {
             } else {
                 hostPart = addr
             }
-            if !hostPart.contains(":") { out = addr + ":\(p)" }
+            guard !hostPart.contains(":") || hostPart.hasSuffix("]") else { return nil }
+            out = addr + ":\(p)"
         }
         return out
     }
@@ -115,9 +116,9 @@ public enum QuickAdd {
     public static func append(to config: inout Config, address: String, currentUser: String) -> String? {
         let s = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "Строка пуста" }
-        guard let d = parse(s, currentUser: currentUser) else { return "Не распознан адрес: \(s)" }
+        guard let d = parse(s, currentUser: currentUser) else { return "Не распознан SSH-адрес" }
         // Уникальность хоста — по всей строке подключения ssh: (а не по имени).
-        if config.hosts.contains(where: { $0.ssh == d.ssh }) { return "Такой хост уже есть: \(d.ssh)" }
+        if config.hosts.contains(where: { $0.ssh == d.ssh }) { return "Такой хост уже есть" }
         // Имя — лишь отображаемая подпись: при совпадении с уже занятым (разные ssh:,
         // напр. несколько логинов на одном bastion) автоматически делаем уникальным,
         // а не отклоняем добавление.
