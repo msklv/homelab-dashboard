@@ -109,6 +109,26 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .help("Консоль действий и ошибок")
+            Menu {
+                Button(action: store.openConfig) {
+                    Label("Открыть конфигурацию", systemImage: "doc.text")
+                }
+                Button(action: store.revealConfig) {
+                    Label("Показать в Finder", systemImage: "folder")
+                }
+                Button(action: store.copyConfigPath) {
+                    Label("Скопировать путь к конфигурации", systemImage: "doc.on.doc")
+                }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 30, height: 30)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Конфигурация YAML")
+            .help("Конфигурация YAML (⌘,)")
             Button(action: store.cycleTheme) {
                 Image(systemName: themeIcon())
                     .font(.system(size: 15, weight: .semibold))

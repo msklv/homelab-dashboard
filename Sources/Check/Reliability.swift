@@ -9,6 +9,7 @@ func testReliability() throws {
     testProcessLimits()
     testConcurrentPolling()
     testReconnect()
+    try testConfigAccess()
     try testConfigFailureAndReload()
 }
 
@@ -126,6 +127,30 @@ private func testReconnect() {
         runner.run(HostConfig(name: h.name, ssh: address), timeout: 1, batch: "test")
     }
     eq(Set(ex.commands.compactMap(socket)).count, 4, "distinct user, port and alias sockets")
+}
+
+private func testConfigAccess() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("Мои серверы/active.yaml")
+    var file = ConfigFile(path: url.path)
+    _ = try file.load()
+    eq(try file.urlForEditing().path, url.resolvingSymlinksInPath().path, "open custom config path")
+    eq(try Config.load(from: url.path), Config(), "first open creates valid empty YAML")
+    let custom = Data("# keep this comment\nhosts: []\n".utf8)
+    try custom.write(to: url)
+    _ = try file.urlForEditing()
+    eq(try Data(contentsOf: url), custom, "opening does not replace external edits")
+    let invalid = Data("hosts: [".utf8)
+    try invalid.write(to: url)
+    var repair = ConfigFile(path: url.path)
+    ok((try? repair.load()) == nil, "invalid config fails to load")
+    eq(try repair.urlForEditing(), file.url, "invalid config can be opened for repair")
+    eq(try Data(contentsOf: url), invalid, "repair keeps original bytes")
+    ok(!fm.fileExists(atPath: url.appendingPathExtension("bak").path), "opening does not rotate backups")
+    try fm.removeItem(at: url)
+    ok((try? file.urlForEditing()) == nil, "opening does not recreate deleted active config")
 }
 
 private func testConfigFailureAndReload() throws {

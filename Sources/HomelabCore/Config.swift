@@ -313,6 +313,15 @@ public struct ConfigFile {
         }
     }
 
+    /// Существующий файл можно открыть для исправления даже при ошибке YAML.
+    /// На первом запуске создаём шаблон. Удалённый после загрузки файл защищён save().
+    public mutating func urlForEditing() throws -> URL {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try save(Config())
+        }
+        return url
+    }
+
     public mutating func save(_ config: Config) throws {
         let text = config.yaml
         guard try Config.parse(text) == config else { throw YamlMiniError.unexpected("ошибка сериализации") }

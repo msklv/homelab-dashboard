@@ -89,6 +89,50 @@ final class DashboardStore: ObservableObject {
         startPoller(with: c)
     }
 
+    // MARK: - Доступ к активному YAML
+
+    private func reportFileError(_ message: String) {
+        errorMessage = message
+        log.log(.error, "config", message)
+    }
+
+    func openConfig() {
+        do {
+            let url = try file.urlForEditing()
+            let workspace = NSWorkspace.shared
+            guard let editor = workspace.urlForApplication(toOpen: url)
+                    ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                reportFileError("Не найден редактор для YAML.")
+                return
+            }
+            workspace.open([url], withApplicationAt: editor, configuration: .init()) { [weak self] _, error in
+                guard let error else { return }
+                DispatchQueue.main.async {
+                    self?.reportFileError("Не удалось открыть конфигурацию. " + error.localizedDescription)
+                }
+            }
+        } catch {
+            reportFileError("Не удалось открыть конфигурацию. " + error.localizedDescription)
+        }
+    }
+
+    func revealConfig() {
+        let url = file.url
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            reportFileError("Файл конфигурации отсутствует. При первом запуске нажмите ⌘, для его создания.")
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func copyConfigPath() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(file.url.path, forType: .string) {
+            reportFileError("Не удалось скопировать путь к конфигурации.")
+        }
+    }
+
     // MARK: - Сохранение изменений в конфиг
 
     /// Применяет мутацию на копию конфига; если она вернула true — пишет файл и
@@ -354,6 +398,10 @@ public struct HomeLabApp: App {
         .windowResizability(.contentSize)
 
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Открыть конфигурацию", action: store.openConfig)
+                    .keyboardShortcut(",", modifiers: .command)
+            }
             // Заменяем системный «About homelab-dashboard» на собственный пункт,
             // иначе в меню приложения дублируются две записи об авторе.
             CommandGroup(replacing: .appInfo) {
